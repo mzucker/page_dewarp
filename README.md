@@ -10,6 +10,10 @@ This tool corrects distorted photographs of book pages and documents, straighten
 
 - **3D Geometric Modeling**: Uses cubic polynomial model to represent page curvature
 - **Advanced Text Detection**: Automatic detection of text regions with fallback strategies
+- **Preprocessing Pipeline** (NEW!): Enhance low-quality scans before dewarping
+  - Auto quality detection
+  - Denoising, contrast enhancement, sharpening
+  - Palette quantization with SV-space background separation (noteshrink-style)
 - **Multiple Output Formats**: Binary (B&W), grayscale, or full color output
 - **Quality Metrics**: Confidence scoring and detailed quality metrics
 - **Batch Processing**: Process multiple images with progress tracking
@@ -199,6 +203,17 @@ optional arguments:
   --no-progress         Disable progress bar
   -v, --verbose         Verbose output with quality metrics
   -q, --quiet           Quiet mode (minimal output)
+
+preprocessing options:
+  --preprocess          Enable preprocessing for low-quality scans
+  --auto-preprocess     Automatically detect quality and preprocess
+  --denoise             Apply denoising (useful for grainy scans)
+  --denoise-strength N  Denoising strength, 1-30 (default: 10)
+  --enhance-contrast    Enhance contrast using CLAHE
+  --sharpen             Sharpen image to improve text clarity
+  --sharpen-amount N    Sharpening strength (default: 1.0)
+  --use-palette         Use palette quantization (noteshrink-style)
+  --palette-colors N    Number of colors in palette (default: 8)
 ```
 
 ## Configuration Parameters
@@ -221,9 +236,98 @@ Create a JSON file with any of these parameters to customize behavior:
 }
 ```
 
+## Preprocessing for Low-Quality Scans (NEW!)
+
+**Phase 2 enhancement** integrates techniques from [noteshrink](https://github.com/mzucker/noteshrink) to enhance low-quality scans before dewarping.
+
+### Quick Start
+
+Automatic quality detection and preprocessing:
+```bash
+python page_dewarp.py scan.jpg --auto-preprocess
+```
+
+Enable all preprocessing steps:
+```bash
+python page_dewarp.py scan.jpg --preprocess
+```
+
+### Preprocessing Options
+
+**Denoising** - Remove scanner noise and grain:
+```bash
+python page_dewarp.py noisy.jpg --denoise --denoise-strength 15
+```
+
+**Contrast Enhancement** - Improve text visibility:
+```bash
+python page_dewarp.py faded.jpg --enhance-contrast
+```
+
+**Sharpening** - Improve clarity of blurry text:
+```bash
+python page_dewarp.py blurry.jpg --sharpen --sharpen-amount 1.5
+```
+
+**Palette Quantization** - Separate text from background (noteshrink-style):
+```bash
+python page_dewarp.py notes.jpg --use-palette --palette-colors 8
+```
+
+**Combined Preprocessing**:
+```bash
+# For very low-quality scans
+python page_dewarp.py lowquality.jpg --denoise --enhance-contrast --sharpen
+
+# For handwritten notes with stains/shadows
+python page_dewarp.py notes.jpg --use-palette --denoise --enhance-contrast
+```
+
+### Preprocessing Techniques
+
+1. **Denoising**: Non-local Means Denoising removes grain while preserving edges
+2. **Contrast Enhancement**: CLAHE (Contrast Limited Adaptive Histogram Equalization) in LAB color space
+3. **Sharpening**: Unsharp masking for improved text clarity
+4. **Palette Quantization**: K-means clustering with SV-space background/foreground separation
+
+**Key Innovation**: Uses Saturation-Value (SV) space instead of RGB for robust text/background separation, even with:
+- Colored paper (yellow, blue, aged)
+- Shadows and uneven lighting
+- Multiple ink colors
+- Stains and discoloration
+
+See [PREPROCESSING_GUIDE.md](PREPROCESSING_GUIDE.md) for detailed documentation.
+
 ## Tips for Low-Quality Scans
 
-For low-quality scans with small or blurry text:
+### With Preprocessing (Recommended)
+
+For blurry scans:
+```bash
+python page_dewarp.py blurry.jpg --sharpen --sharpen-amount 1.5
+```
+
+For noisy scans (grainy, JPEG artifacts):
+```bash
+python page_dewarp.py noisy.jpg --denoise --denoise-strength 15 --sharpen
+```
+
+For low-resolution scans (text few pixels tall):
+```bash
+python page_dewarp.py lowres.jpg --sharpen --enhance-contrast --config config_example.json
+```
+
+For handwritten notes:
+```bash
+python page_dewarp.py notes.jpg --use-palette --denoise --enhance-contrast
+```
+
+For aged/stained documents:
+```bash
+python page_dewarp.py old.jpg --auto-preprocess
+```
+
+### Without Preprocessing
 
 1. **Use a custom config file** with lower detection thresholds:
    ```json
@@ -287,12 +391,17 @@ These metrics are saved to `*_metrics.json` files for further analysis.
 
 ## Algorithm Overview
 
-1. **Preprocessing**: Resize image to screen resolution for processing
-2. **Text Detection**: Use adaptive thresholding and morphological operations
-3. **Span Assembly**: Group detected contours into horizontal text lines
-4. **3D Model Fitting**: Estimate page orientation and corners using PCA
-5. **Optimization**: Minimize reprojection error using cubic sheet model
-6. **Image Remapping**: Apply transformation to flatten the page
+1. **Optional Preprocessing** (Phase 2): Enhance low-quality scans
+   - Denoising (Non-local Means)
+   - Background/foreground separation (SV space)
+   - Contrast enhancement (CLAHE)
+   - Sharpening (Unsharp masking)
+2. **Image Resizing**: Resize to screen resolution for processing
+3. **Text Detection**: Adaptive thresholding and morphological operations
+4. **Span Assembly**: Group detected contours into horizontal text lines
+5. **3D Model Fitting**: Estimate page orientation and corners using PCA
+6. **Optimization**: Minimize reprojection error using cubic sheet model
+7. **Image Remapping**: Apply transformation to flatten the page
 
 ## Development
 
@@ -323,7 +432,18 @@ mypy page_dewarp.py
 
 ## Changelog
 
-### Version 2.0.0 (2025)
+### Version 2.1.0 (2025) - Phase 2
+- **NEW**: Preprocessing pipeline for low-quality scans
+- **NEW**: Auto quality detection with `--auto-preprocess`
+- **NEW**: Denoising with Non-local Means
+- **NEW**: Contrast enhancement with CLAHE
+- **NEW**: Sharpening with unsharp masking
+- **NEW**: Palette quantization (noteshrink-style)
+- **NEW**: SV-space background/foreground separation
+- **NEW**: Comprehensive preprocessing guide
+- **NEW**: Config presets for different document types
+
+### Version 2.0.0 (2025) - Phase 1 & 3
 - **BREAKING**: Requires Python 3.8+
 - Added modern CLI with argparse
 - Added configuration file support (JSON)

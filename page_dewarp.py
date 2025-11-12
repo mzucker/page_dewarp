@@ -22,6 +22,18 @@ import numpy as np
 import scipy.optimize
 from tqdm import tqdm
 
+# Import preprocessing module
+try:
+    from preprocessing import (
+        preprocess_for_low_quality,
+        auto_detect_quality,
+        quantize_image
+    )
+    PREPROCESSING_AVAILABLE = True
+except ImportError:
+    PREPROCESSING_AVAILABLE = False
+    logging.warning('Preprocessing module not available')
+
 # for some reason pylint complains about cv2 members being undefined :(
 # pylint: disable=E1101
 
@@ -1061,6 +1073,67 @@ Examples:
         help='JSON configuration file to override default parameters'
     )
 
+    # Preprocessing options (Phase 2: Low-Quality Scan Support)
+    preprocess_group = parser.add_argument_group('preprocessing options',
+                                                  'Options for enhancing low-quality scans')
+
+    preprocess_group.add_argument(
+        '--preprocess',
+        action='store_true',
+        help='Enable preprocessing for low-quality scans'
+    )
+
+    preprocess_group.add_argument(
+        '--auto-preprocess',
+        action='store_true',
+        help='Automatically detect quality and apply appropriate preprocessing'
+    )
+
+    preprocess_group.add_argument(
+        '--denoise',
+        action='store_true',
+        help='Apply denoising (useful for grainy scans)'
+    )
+
+    preprocess_group.add_argument(
+        '--denoise-strength',
+        type=int,
+        default=10,
+        help='Denoising strength, 1-30 (default: 10)'
+    )
+
+    preprocess_group.add_argument(
+        '--enhance-contrast',
+        action='store_true',
+        help='Enhance contrast using CLAHE'
+    )
+
+    preprocess_group.add_argument(
+        '--sharpen',
+        action='store_true',
+        help='Sharpen image to improve text clarity'
+    )
+
+    preprocess_group.add_argument(
+        '--sharpen-amount',
+        type=float,
+        default=1.0,
+        help='Sharpening strength (default: 1.0)'
+    )
+
+    preprocess_group.add_argument(
+        '--use-palette',
+        action='store_true',
+        help='Use palette quantization (noteshrink-style)'
+    )
+
+    preprocess_group.add_argument(
+        '--palette-colors',
+        type=int,
+        default=8,
+        help='Number of colors in palette (default: 8)'
+    )
+
     # Processing options
     parser.add_argument(
         '--no-progress',
@@ -1109,8 +1182,8 @@ def load_config(config_file):
         sys.exit(1)
 
 
-def apply_config(config):
-    """Apply configuration parameters to global variables."""
+def apply_config(config, args=None):
+    """Apply configuration parameters to global variables and args."""
     global PAGE_MARGIN_X, PAGE_MARGIN_Y, OUTPUT_ZOOM, OUTPUT_DPI
     global REMAP_DECIMATE, ADAPTIVE_WINSZ
     global TEXT_MIN_WIDTH, TEXT_MIN_HEIGHT, TEXT_MIN_ASPECT, TEXT_MAX_THICKNESS
@@ -1134,6 +1207,29 @@ def apply_config(config):
     if 'adaptive_winsz' in config:
         ADAPTIVE_WINSZ = config['adaptive_winsz']
 
+    # Apply preprocessing config to args if provided
+    if args and 'preprocessing' in config:
+        preproc = config['preprocessing']
+        # Only override if not already set by command-line
+        if not args.preprocess and preproc.get('enabled', False):
+            args.preprocess = True
+        if not args.auto_preprocess and preproc.get('auto_detect', False):
+            args.auto_preprocess = True
+        if 'denoise' in preproc and not args.denoise:
+            args.denoise = preproc['denoise']
+        if 'denoise_strength' in preproc:
+            args.denoise_strength = preproc.get('denoise_strength', args.denoise_strength)
+        if 'enhance_contrast' in preproc and not args.enhance_contrast:
+            args.enhance_contrast = preproc['enhance_contrast']
+        if 'sharpen' in preproc and not args.sharpen:
+            args.sharpen = preproc['sharpen']
+        if 'sharpen_amount' in preproc:
+            args.sharpen_amount = preproc.get('sharpen_amount', args.sharpen_amount)
+        if 'use_palette' in preproc and not args.use_palette:
+            args.use_palette = preproc['use_palette']
+        if 'palette_colors' in preproc:
+            args.palette_colors = preproc.get('palette_colors', args.palette_colors)
+
 
 def main():
     args = parse_arguments()
@@ -1147,7 +1243,7 @@ def main():
     # Load config file if specified
     if args.config:
         config = load_config(args.config)
-        apply_config(config)
+        apply_config(config, args)
 
     # Apply command-line overrides
     global DEBUG_LEVEL, DEBUG_OUTPUT, OUTPUT_ZOOM, OUTPUT_DPI
@@ -1173,12 +1269,53 @@ def main():
     for imgfile in image_files:
 
         img = cv2.imread(imgfile)
-        small = resize_to_screen(img)
+
+        if img is None:
+            logger.error('Failed to load image: %s', imgfile)
+            continue
+
         basename = os.path.basename(imgfile)
         name, _ = os.path.splitext(basename)
 
-        logger.info('loaded %s with size %s and resized to %s',
-                    basename, imgsize(img), imgsize(small))
+        logger.info('loaded %s with size %s', basename, imgsize(img))
+
+        # Phase 2: Preprocessing for low-quality scans
+        if (args.preprocess or args.auto_preprocess or args.denoise or
+            args.enhance_contrast or args.sharpen or args.use_palette):
+
+            if not PREPROCESSING_AVAILABLE:
+                logger.warning('Preprocessing requested but preprocessing module not available')
+            else:
+                # Auto-detect quality and get recommendations
+                if args.auto_preprocess:
+                    quality_score, recommendations = auto_detect_quality(img)
+                    logger.info('  Quality score: %.1f/100', quality_score)
+
+                    if quality_score < 60:
+                        logger.info('  Low quality detected, applying auto preprocessing')
+                        preprocess_config = recommendations
+                    else:
+                        logger.info('  Good quality, skipping preprocessing')
+                        preprocess_config = None
+                else:
+                    # Use user-specified options
+                    preprocess_config = {
+                        'denoise': args.denoise or args.preprocess,
+                        'denoise_strength': args.denoise_strength,
+                        'enhance_contrast': args.enhance_contrast or args.preprocess,
+                        'sharpen': args.sharpen or args.preprocess,
+                        'sharpen_amount': args.sharpen_amount,
+                        'use_palette': args.use_palette,
+                        'palette_colors': args.palette_colors,
+                    }
+
+                # Apply preprocessing
+                if preprocess_config:
+                    logger.info('  Preprocessing image...')
+                    img = preprocess_for_low_quality(img, preprocess_config)
+
+        small = resize_to_screen(img)
+        logger.info('  Resized to %s for processing', imgsize(small))
 
         if DEBUG_LEVEL >= 3:
             debug_show(name, 0.0, 'original', small)

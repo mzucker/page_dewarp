@@ -25,26 +25,75 @@
 
   "focal_length": 1.2,
 
+  "preprocessing": {
+    "enabled": false,
+    "auto_detect": false,
+    "denoise": true,
+    "denoise_strength": 10,
+    "enhance_contrast": true,
+    "sharpen": true,
+    "sharpen_amount": 1.0,
+    "use_palette": false,
+    "palette_colors": 8,
+    "quantize_bits": 6
+  },
+
   "presets": {
     "low_quality": {
       "description": "For low-quality scans with small or blurry text",
       "text_min_width": 8,
       "text_min_height": 1,
       "adaptive_winsz": 35,
-      "span_min_width": 20
+      "span_min_width": 20,
+      "preprocessing": {
+        "enabled": true,
+        "denoise": true,
+        "denoise_strength": 15,
+        "enhance_contrast": true,
+        "sharpen": true,
+        "sharpen_amount": 1.5
+      }
     },
     "high_quality": {
       "description": "For high-quality scans",
       "text_min_width": 20,
       "text_min_height": 3,
       "adaptive_winsz": 75,
-      "span_min_width": 40
+      "span_min_width": 40,
+      "preprocessing": {
+        "enabled": false
+      }
     },
     "receipt": {
       "description": "For narrow documents like receipts",
       "page_margin_x": 20,
       "text_min_width": 10,
       "span_min_width": 15
+    },
+    "handwritten_notes": {
+      "description": "For handwritten notes (uses noteshrink techniques)",
+      "text_min_width": 10,
+      "adaptive_winsz": 45,
+      "preprocessing": {
+        "enabled": true,
+        "denoise": true,
+        "use_palette": true,
+        "palette_colors": 8,
+        "enhance_contrast": true
+      }
+    },
+    "old_documents": {
+      "description": "For aged documents with stains and discoloration",
+      "text_min_width": 12,
+      "adaptive_winsz": 40,
+      "preprocessing": {
+        "enabled": true,
+        "auto_detect": true,
+        "denoise": true,
+        "denoise_strength": 12,
+        "enhance_contrast": true,
+        "sharpen": true
+      }
     }
   }
 }
