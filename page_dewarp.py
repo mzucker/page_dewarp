@@ -12,13 +12,25 @@
 import os
 import sys
 import datetime
+import logging
+import argparse
+import json
+from pathlib import Path
 import cv2
 from PIL import Image
 import numpy as np
 import scipy.optimize
+from tqdm import tqdm
 
 # for some reason pylint complains about cv2 members being undefined :(
 # pylint: disable=E1101
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(message)s'
+)
+logger = logging.getLogger(__name__)
 
 PAGE_MARGIN_X = 50       # reduced px to ignore near L/R edge
 PAGE_MARGIN_Y = 20       # reduced px to ignore near T/B edge
@@ -446,8 +458,8 @@ def get_contours(name, small, pagemask, masktype):
 
     mask = get_mask(name, small, pagemask, masktype)
 
-    _, contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                      cv2.CHAIN_APPROX_NONE)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_NONE)
 
     contours_out = []
 
@@ -554,7 +566,7 @@ def sample_spans(shape, spans):
             xmin, ymin = cinfo.rect[:2]
 
             step = SPAN_PX_PER_STEP
-            start = ((len(means)-1) % step) / 2
+            start = ((len(means)-1) % step) // 2
 
             contour_points += [(x+xmin, means[x]+ymin)
                                for x in range(start, len(means), step)]
@@ -728,28 +740,130 @@ def make_keypoint_index(span_counts):
     return keypoint_index
 
 
-def optimize_params(name, small, dstpoints, span_counts, params):
+def calculate_quality_metrics(img, spans, initial_error, final_error, optimization_time):
+    """Calculate quality metrics for the dewarping process."""
+    metrics = {}
+
+    # Optimization quality
+    metrics['initial_error'] = float(initial_error)
+    metrics['final_error'] = float(final_error)
+    metrics['error_reduction'] = float(initial_error - final_error)
+    metrics['error_reduction_pct'] = float((initial_error - final_error) / initial_error * 100) if initial_error > 0 else 0
+    metrics['optimization_time'] = float(optimization_time)
+
+    # Text detection confidence
+    metrics['num_spans'] = len(spans)
+    metrics['num_contours'] = sum(len(span) for span in spans)
+
+    # Average span width (indicator of text line detection quality)
+    span_widths = []
+    for span in spans:
+        width = sum(cinfo.local_xrng[1] - cinfo.local_xrng[0] for cinfo in span)
+        span_widths.append(width)
+
+    metrics['avg_span_width'] = float(np.mean(span_widths)) if span_widths else 0
+    metrics['min_span_width'] = float(np.min(span_widths)) if span_widths else 0
+    metrics['max_span_width'] = float(np.max(span_widths)) if span_widths else 0
+
+    # Image sharpness (Laplacian variance)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
+    metrics['input_sharpness'] = float(laplacian_var)
+
+    # Overall confidence score (0-100)
+    confidence = 0
+    if metrics['num_spans'] >= 3:
+        confidence += 30
+    elif metrics['num_spans'] >= 1:
+        confidence += 15
+
+    if metrics['error_reduction_pct'] > 50:
+        confidence += 40
+    elif metrics['error_reduction_pct'] > 20:
+        confidence += 20
+
+    if metrics['avg_span_width'] > 100:
+        confidence += 20
+    elif metrics['avg_span_width'] > 50:
+        confidence += 10
+
+    if laplacian_var > 500:
+        confidence += 10
+    elif laplacian_var > 100:
+        confidence += 5
+
+    metrics['confidence_score'] = min(100, confidence)
+
+    return metrics
+
+
+def optimize_params(name, small, dstpoints, span_counts, params,
+                   method='Powell', max_iter=None, verbose=False):
 
     keypoint_index = make_keypoint_index(span_counts)
 
+    iteration_count = [0]
+    error_history = []
+
     def objective(pvec):
         ppts = project_keypoints(pvec, keypoint_index)
-        return np.sum((dstpoints - ppts)**2)
+        error = np.sum((dstpoints - ppts)**2)
+        iteration_count[0] += 1
+        error_history.append(error)
+        return error
 
-    print '  initial objective is', objective(params)
+    initial_error = objective(params)
+    logger.info('  initial objective is %s', initial_error)
 
     if DEBUG_LEVEL >= 1:
         projpts = project_keypoints(params, keypoint_index)
         display = draw_correspondences(small, dstpoints, projpts)
         debug_show(name, 4, 'keypoints before', display)
 
-    print '  optimizing', len(params), 'parameters...'
+    logger.info('  optimizing %s parameters using %s...', len(params), method)
+
+    # Set up optimization options
+    options = {}
+    if max_iter:
+        if method in ['Powell', 'Nelder-Mead']:
+            options['maxiter'] = max_iter
+        else:
+            options['maxiter'] = max_iter
+
+    if verbose:
+        options['disp'] = True
+
     start = datetime.datetime.now()
-    res = scipy.optimize.minimize(objective, params,
-                                  method='Powell')
+
+    # Run optimization with error handling
+    try:
+        res = scipy.optimize.minimize(objective, params,
+                                     method=method,
+                                     options=options)
+        success = res.success
+    except Exception as e:
+        logger.warning('  optimization failed with %s: %s', method, e)
+        if method != 'Powell':
+            logger.info('  falling back to Powell method...')
+            res = scipy.optimize.minimize(objective, params,
+                                         method='Powell')
+            success = res.success
+        else:
+            raise
+
     end = datetime.datetime.now()
-    print '  optimization took', round((end-start).total_seconds(), 2), 'sec.'
-    print '  final objective is', res.fun
+    optimization_time = (end-start).total_seconds()
+    final_error = res.fun
+
+    logger.info('  optimization took %s sec.', round(optimization_time, 2))
+    logger.info('  final objective is %s (success: %s)', final_error, success)
+
+    if verbose:
+        logger.debug('  iterations: %d', iteration_count[0])
+        if len(error_history) > 1:
+            logger.debug('  convergence rate: %.2f%%',
+                        (error_history[0] - error_history[-1]) / error_history[0] * 100)
+
     params = res.x
 
     if DEBUG_LEVEL >= 1:
@@ -757,7 +871,7 @@ def optimize_params(name, small, dstpoints, span_counts, params):
         display = draw_correspondences(small, dstpoints, projpts)
         debug_show(name, 5, 'keypoints after', display)
 
-    return params
+    return params, initial_error, final_error, optimization_time
 
 
 def get_page_dims(corners, rough_dims, params):
@@ -773,12 +887,12 @@ def get_page_dims(corners, rough_dims, params):
     res = scipy.optimize.minimize(objective, dims, method='Powell')
     dims = res.x
 
-    print '  got page dims', dims[0], 'x', dims[1]
+    logger.info('  got page dims %s x %s', dims[0], dims[1])
 
     return dims
 
 
-def remap_image(name, img, small, page_dims, params):
+def remap_image(name, img, small, page_dims, params, output_format='binary', output_dir='.'):
 
     height = 0.5 * page_dims[1] * OUTPUT_ZOOM * img.shape[0]
     height = round_nearest_multiple(height, REMAP_DECIMATE)
@@ -786,10 +900,10 @@ def remap_image(name, img, small, page_dims, params):
     width = round_nearest_multiple(height * page_dims[0] / page_dims[1],
                                    REMAP_DECIMATE)
 
-    print '  output will be {}x{}'.format(width, height)
+    logger.info('  output will be %sx%s', width, height)
 
-    height_small = height / REMAP_DECIMATE
-    width_small = width / REMAP_DECIMATE
+    height_small = height // REMAP_DECIMATE
+    width_small = width // REMAP_DECIMATE
 
     page_x_range = np.linspace(0, page_dims[0], width_small)
     page_y_range = np.linspace(0, page_dims[1], height_small)
@@ -813,51 +927,258 @@ def remap_image(name, img, small, page_dims, params):
     image_y_coords = cv2.resize(image_y_coords, (width, height),
                                 interpolation=cv2.INTER_CUBIC)
 
-    img_gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    # Remap the image based on output format
+    if output_format == 'color':
+        # Remap color image
+        remapped = cv2.remap(img, image_x_coords, image_y_coords,
+                            cv2.INTER_CUBIC,
+                            None, cv2.BORDER_REPLICATE)
 
-    remapped = cv2.remap(img_gray, image_x_coords, image_y_coords,
-                         cv2.INTER_CUBIC,
-                         None, cv2.BORDER_REPLICATE)
+        # Convert BGR to RGB for PIL
+        remapped = cv2.cvtColor(remapped, cv2.COLOR_BGR2RGB)
+        pil_image = Image.fromarray(remapped)
+        suffix = '_color.png'
 
-    thresh = cv2.adaptiveThreshold(remapped, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
-                                   cv2.THRESH_BINARY, ADAPTIVE_WINSZ, 25)
+    elif output_format == 'grayscale':
+        # Remap grayscale
+        img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        remapped = cv2.remap(img_gray, image_x_coords, image_y_coords,
+                            cv2.INTER_CUBIC,
+                            None, cv2.BORDER_REPLICATE)
 
-    pil_image = Image.fromarray(thresh)
-    pil_image = pil_image.convert('1')
+        pil_image = Image.fromarray(remapped)
+        suffix = '_gray.png'
 
-    threshfile = name + '_thresh.png'
+    else:  # binary (default)
+        # Remap grayscale then threshold
+        img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        remapped = cv2.remap(img_gray, image_x_coords, image_y_coords,
+                            cv2.INTER_CUBIC,
+                            None, cv2.BORDER_REPLICATE)
+
+        thresh = cv2.adaptiveThreshold(remapped, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                       cv2.THRESH_BINARY, ADAPTIVE_WINSZ, 25)
+
+        pil_image = Image.fromarray(thresh)
+        pil_image = pil_image.convert('1')
+        suffix = '_thresh.png'
+
+    # Save to output directory
+    output_path = Path(output_dir) / (name + suffix)
+    threshfile = str(output_path)
     pil_image.save(threshfile, dpi=(OUTPUT_DPI, OUTPUT_DPI))
 
     if DEBUG_LEVEL >= 1:
+        # Convert PIL image back to numpy for display
+        display_img = np.array(pil_image)
+        if len(display_img.shape) == 2 or display_img.shape[2] == 1:
+            # Grayscale or binary
+            if len(display_img.shape) == 3:
+                display_img = display_img[:, :, 0]
+        else:
+            # Color - convert RGB to BGR for OpenCV
+            display_img = cv2.cvtColor(display_img, cv2.COLOR_RGB2BGR)
+
         height = small.shape[0]
-        width = int(round(height * float(thresh.shape[1])/thresh.shape[0]))
-        display = cv2.resize(thresh, (width, height),
-                             interpolation=cv2.INTER_AREA)
+        width = int(round(height * float(display_img.shape[1])/display_img.shape[0]))
+        display = cv2.resize(display_img, (width, height),
+                            interpolation=cv2.INTER_AREA)
         debug_show(name, 6, 'output', display)
 
     return threshfile
 
 
-def main():
+def parse_arguments():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description='Page dewarping and thresholding using a cubic sheet model',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Examples:
+  %(prog)s input.jpg
+  %(prog)s *.jpg --output-dir ./output
+  %(prog)s scan.jpg --debug-level 2 --output-format color
+  %(prog)s pages/*.jpg --config my_config.json
+        '''
+    )
 
-    if len(sys.argv) < 2:
-        print 'usage:', sys.argv[0], 'IMAGE1 [IMAGE2 ...]'
-        sys.exit(0)
+    # Positional arguments
+    parser.add_argument(
+        'images',
+        nargs='+',
+        help='Input image files to process'
+    )
+
+    # Output options
+    parser.add_argument(
+        '-o', '--output-dir',
+        type=str,
+        default='.',
+        help='Output directory for processed images (default: current directory)'
+    )
+
+    parser.add_argument(
+        '-f', '--output-format',
+        choices=['binary', 'grayscale', 'color'],
+        default='binary',
+        help='Output format: binary (default), grayscale, or color'
+    )
+
+    parser.add_argument(
+        '--output-zoom',
+        type=float,
+        default=OUTPUT_ZOOM,
+        help=f'Output zoom relative to original (default: {OUTPUT_ZOOM})'
+    )
+
+    parser.add_argument(
+        '--output-dpi',
+        type=int,
+        default=OUTPUT_DPI,
+        help=f'Output DPI for PNG files (default: {OUTPUT_DPI})'
+    )
+
+    # Debug options
+    parser.add_argument(
+        '-d', '--debug-level',
+        type=int,
+        choices=[0, 1, 2, 3],
+        default=DEBUG_LEVEL,
+        help='Debug level: 0=none, 1=some, 2=lots, 3=all (default: 0)'
+    )
+
+    parser.add_argument(
+        '--debug-output',
+        choices=['file', 'screen', 'both'],
+        default=DEBUG_OUTPUT,
+        help='Where to send debug output (default: file)'
+    )
+
+    # Configuration
+    parser.add_argument(
+        '-c', '--config',
+        type=str,
+        help='JSON configuration file to override default parameters'
+    )
+
+    # Processing options
+    parser.add_argument(
+        '--no-progress',
+        action='store_true',
+        help='Disable progress bar'
+    )
+
+    parser.add_argument(
+        '--optimization-method',
+        choices=['Powell', 'L-BFGS-B', 'Nelder-Mead', 'SLSQP'],
+        default='Powell',
+        help='Optimization method to use (default: Powell)'
+    )
+
+    parser.add_argument(
+        '--max-iterations',
+        type=int,
+        default=None,
+        help='Maximum iterations for optimization (default: method-specific)'
+    )
+
+    parser.add_argument(
+        '-v', '--verbose',
+        action='store_true',
+        help='Verbose output'
+    )
+
+    parser.add_argument(
+        '-q', '--quiet',
+        action='store_true',
+        help='Quiet mode (minimal output)'
+    )
+
+    return parser.parse_args()
+
+
+def load_config(config_file):
+    """Load configuration from JSON file."""
+    try:
+        with open(config_file, 'r') as f:
+            config = json.load(f)
+        logger.info('Loaded configuration from %s', config_file)
+        return config
+    except Exception as e:
+        logger.error('Error loading config file %s: %s', config_file, e)
+        sys.exit(1)
+
+
+def apply_config(config):
+    """Apply configuration parameters to global variables."""
+    global PAGE_MARGIN_X, PAGE_MARGIN_Y, OUTPUT_ZOOM, OUTPUT_DPI
+    global REMAP_DECIMATE, ADAPTIVE_WINSZ
+    global TEXT_MIN_WIDTH, TEXT_MIN_HEIGHT, TEXT_MIN_ASPECT, TEXT_MAX_THICKNESS
+    global EDGE_MAX_OVERLAP, EDGE_MAX_LENGTH, EDGE_ANGLE_COST, EDGE_MAX_ANGLE
+    global SPAN_MIN_WIDTH, SPAN_PX_PER_STEP, FOCAL_LENGTH
+    global DEBUG_LEVEL, DEBUG_OUTPUT
+
+    # Apply each config parameter if present
+    if 'page_margin_x' in config:
+        PAGE_MARGIN_X = config['page_margin_x']
+    if 'page_margin_y' in config:
+        PAGE_MARGIN_Y = config['page_margin_y']
+    if 'output_zoom' in config:
+        OUTPUT_ZOOM = config['output_zoom']
+    if 'output_dpi' in config:
+        OUTPUT_DPI = config['output_dpi']
+    if 'text_min_width' in config:
+        TEXT_MIN_WIDTH = config['text_min_width']
+    if 'text_min_height' in config:
+        TEXT_MIN_HEIGHT = config['text_min_height']
+    if 'adaptive_winsz' in config:
+        ADAPTIVE_WINSZ = config['adaptive_winsz']
+
+
+def main():
+    args = parse_arguments()
+
+    # Set up logging level
+    if args.quiet:
+        logger.setLevel(logging.WARNING)
+    elif args.verbose:
+        logger.setLevel(logging.DEBUG)
+
+    # Load config file if specified
+    if args.config:
+        config = load_config(args.config)
+        apply_config(config)
+
+    # Apply command-line overrides
+    global DEBUG_LEVEL, DEBUG_OUTPUT, OUTPUT_ZOOM, OUTPUT_DPI
+    DEBUG_LEVEL = args.debug_level
+    DEBUG_OUTPUT = args.debug_output
+    OUTPUT_ZOOM = args.output_zoom
+    OUTPUT_DPI = args.output_dpi
+
+    # Create output directory if needed
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     if DEBUG_LEVEL > 0 and DEBUG_OUTPUT != 'file':
         cv2.namedWindow(WINDOW_NAME)
 
     outfiles = []
 
-    for imgfile in sys.argv[1:]:
+    # Setup progress bar
+    image_files = args.images
+    if not args.no_progress and not args.quiet:
+        image_files = tqdm(image_files, desc='Processing images', unit='img')
+
+    for imgfile in image_files:
 
         img = cv2.imread(imgfile)
         small = resize_to_screen(img)
         basename = os.path.basename(imgfile)
         name, _ = os.path.splitext(basename)
 
-        print 'loaded', basename, 'with size', imgsize(img),
-        print 'and resized to', imgsize(small)
+        logger.info('loaded %s with size %s and resized to %s',
+                    basename, imgsize(img), imgsize(small))
 
         if DEBUG_LEVEL >= 3:
             debug_show(name, 0.0, 'original', small)
@@ -868,20 +1189,20 @@ def main():
         spans = assemble_spans(name, small, pagemask, cinfo_list)
 
         if len(spans) < 3:
-            print '  detecting lines because only', len(spans), 'text spans'
+            logger.info('  detecting lines because only %s text spans', len(spans))
             cinfo_list = get_contours(name, small, pagemask, 'line')
             spans2 = assemble_spans(name, small, pagemask, cinfo_list)
             if len(spans2) > len(spans):
                 spans = spans2
 
         if len(spans) < 1:
-            print 'skipping', name, 'because only', len(spans), 'spans'
+            logger.warning('skipping %s because only %s spans', name, len(spans))
             continue
 
         span_points = sample_spans(small.shape, spans)
 
-        print '  got', len(spans), 'spans',
-        print 'with', sum([len(pts) for pts in span_points]), 'points.'
+        logger.info('  got %s spans with %s points',
+                    len(spans), sum([len(pts) for pts in span_points]))
 
         corners, ycoords, xcoords = keypoints_from_samples(name, small,
                                                            pagemask,
@@ -894,21 +1215,44 @@ def main():
         dstpoints = np.vstack((corners[0].reshape((1, 1, 2)),) +
                               tuple(span_points))
 
-        params = optimize_params(name, small,
-                                 dstpoints,
-                                 span_counts, params)
+        params, initial_error, final_error, optimization_time = optimize_params(
+            name, small, dstpoints, span_counts, params,
+            method=args.optimization_method,
+            max_iter=args.max_iterations,
+            verbose=args.verbose)
 
         page_dims = get_page_dims(corners, rough_dims, params)
 
-        outfile = remap_image(name, img, small, page_dims, params)
+        # Calculate quality metrics
+        metrics = calculate_quality_metrics(img, spans, initial_error,
+                                           final_error, optimization_time)
+
+        # Log quality metrics
+        if args.verbose:
+            logger.info('  Quality Metrics:')
+            logger.info('    Confidence Score: %d/100', metrics['confidence_score'])
+            logger.info('    Error Reduction: %.1f%%', metrics['error_reduction_pct'])
+            logger.info('    Spans Detected: %d', metrics['num_spans'])
+            logger.info('    Input Sharpness: %.1f', metrics['input_sharpness'])
+
+        outfile = remap_image(name, img, small, page_dims, params,
+                             output_format=args.output_format,
+                             output_dir=args.output_dir)
 
         outfiles.append(outfile)
 
-        print '  wrote', outfile
-        print
+        # Save metrics to JSON file if verbose
+        if args.verbose:
+            metrics_file = Path(args.output_dir) / (name + '_metrics.json')
+            with open(metrics_file, 'w') as f:
+                json.dump(metrics, f, indent=2)
+            logger.info('  wrote metrics to %s', metrics_file)
 
-    print 'to convert to PDF (requires ImageMagick):'
-    print '  convert -compress Group4 ' + ' '.join(outfiles) + ' output.pdf'
+        logger.info('  wrote %s (confidence: %d/100)', outfile, metrics['confidence_score'])
+        logger.info('')
+
+    logger.info('to convert to PDF (requires ImageMagick):')
+    logger.info('  convert -compress Group4 %s output.pdf', ' '.join(outfiles))
 
 
 if __name__ == '__main__':

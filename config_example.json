@@ -1,0 +1,50 @@
+{
+  "description": "Example configuration file for page_dewarp",
+  "comments": "Adjust these parameters for your specific use case",
+
+  "page_margin_x": 50,
+  "page_margin_y": 20,
+
+  "output_zoom": 1.0,
+  "output_dpi": 300,
+
+  "text_min_width": 15,
+  "text_min_height": 2,
+  "text_min_aspect": 1.5,
+  "text_max_thickness": 10,
+
+  "adaptive_winsz": 55,
+
+  "edge_max_overlap": 1.0,
+  "edge_max_length": 100.0,
+  "edge_angle_cost": 10.0,
+  "edge_max_angle": 7.5,
+
+  "span_min_width": 30,
+  "span_px_per_step": 20,
+
+  "focal_length": 1.2,
+
+  "presets": {
+    "low_quality": {
+      "description": "For low-quality scans with small or blurry text",
+      "text_min_width": 8,
+      "text_min_height": 1,
+      "adaptive_winsz": 35,
+      "span_min_width": 20
+    },
+    "high_quality": {
+      "description": "For high-quality scans",
+      "text_min_width": 20,
+      "text_min_height": 3,
+      "adaptive_winsz": 75,
+      "span_min_width": 40
+    },
+    "receipt": {
+      "description": "For narrow documents like receipts",
+      "page_margin_x": 20,
+      "text_min_width": 10,
+      "span_min_width": 15
+    }
+  }
+}
